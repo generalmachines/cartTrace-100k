@@ -316,8 +316,8 @@ async def _replay_once(
             clock=clock,
             handle_signals=False,
         )
-    found = await asyncio.to_thread(lambda: sorted(out.rglob(f"{episode_id}/outcome.json")))
-    again: Mapping[str, Any] = loads(found[-1].read_bytes()) if found else {}
+    found = await asyncio.to_thread(outcome_of, out, episode_id)
+    again: Mapping[str, Any] = loads(found.read_bytes()) if found else {}
     published = outcome.get("state_digest") or {}
     replayed = again.get("state_digest") or {}
     return ReplayResult(
@@ -327,5 +327,44 @@ async def _replay_once(
         state=(published.get("state"), replayed.get("state")),
         events=(published.get("events"), replayed.get("events")),
         calls=(len(calls), chat.asked),
-        bundle=str(found[-1].parent) if found else None,
+        bundle=str(found.parent) if found else None,
     )
+
+
+def outcome_of(root: Path, episode_id: str) -> Path | None:
+    """The outcome.json that says how `episode_id` ended in the run store at `root`, or None when no run of it ended.
+
+    Why not any outcome.json. A v1 row's bundle that ends in a system problem (a harness or model error) is moved from
+    `episodes/` to `quarantine/<date>/<run>/<episode>`, and the row is run again; a run's later quarantined attempts
+    go to `<episode>~2`, `<episode>~3`, ... (`carttrace.collect.quarantine`). So a bundle under `episodes/` that ended
+    is the outcome, picked as every reader picks one (`carttrace.trace.reader.resolved`). With none, every attempt
+    failed, and the last one stands: attempts are ordered by that number, not by their times, which a replay takes
+    from the trace's clock. The number counts within one run; a store that holds attempts of several runs (a folder
+    reused across invocations) has no reliable order between runs, and their attempts are then ordered by number,
+    end time and path. Bundles are matched by the episode their header names; one that cannot be read is passed
+    over."""
+    from carttrace.collect.quarantine import QUARANTINE_PREFIX
+    from carttrace.storage.local import LocalBlobStore
+    from carttrace.trace.layout import EPISODES_PREFIX, OUTCOME_FILE
+    from carttrace.trace.reader import resolved, scan
+    from carttrace.trace.schema import BundleSummary
+
+    store = LocalBlobStore(root)
+
+    def ended(prefix: str) -> list[BundleSummary]:
+        return [s for s in scan(store, prefix, unreadable=[]) if s.episode_id == episode_id and s.end_reason]
+
+    counted = ended(EPISODES_PREFIX)
+    if counted:
+        return root / resolved(counted)[episode_id].path / OUTCOME_FILE
+    attempts = ended(QUARANTINE_PREFIX)
+    if not attempts:
+        return None
+    last = max(attempts, key=lambda s: (_attempt(s.path), s.ended_at or "", s.path))
+    return root / last.path / OUTCOME_FILE
+
+
+def _attempt(path: str) -> int:
+    """Which attempt a quarantined bundle was in its run: 1 for `<episode>`, n for `<episode>~n`."""
+    _, _, n = path.rpartition("/")[2].partition("~")
+    return int(n) if n.isdigit() else 1

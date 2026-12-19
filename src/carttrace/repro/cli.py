@@ -97,6 +97,7 @@ def cmd_rerun(args: argparse.Namespace) -> int:
     )
     settings = base.model_copy(update={"endpoints": {**base.endpoints, "agent": agent}})
     from carttrace.repro.published import load_published, published_ids
+    from carttrace.repro.replay import outcome_of
     from carttrace.repro.worlds import world_files
 
     row = one_row(_manifest(args.worlds, bundle), str(header["episode_id"]))
@@ -106,14 +107,14 @@ def cmd_rerun(args: argparse.Namespace) -> int:
         asyncio.run(
             run_manifest(row, settings=settings, live_flag=False, store=LocalBlobStore(out), handle_signals=False)
         )
-    found = sorted(out.rglob(f"{header['episode_id']}/outcome.json"))
-    if not found:
+    found = outcome_of(out, str(header["episode_id"]))
+    if found is None:
         print("the rerun wrote no outcome; see the run's status under", var, file=sys.stderr)
         return 1
-    outcome = json.loads(found[-1].read_text())
+    outcome = json.loads(found.read_text())
     print(f"ended     {outcome.get('end_reason')}")
     print(f"cart      {json.dumps(outcome.get('final_cart'))[:300]}")
-    print(f"bundle    {found[-1].parent}")
+    print(f"bundle    {found.parent}")
     return 0
 
 
