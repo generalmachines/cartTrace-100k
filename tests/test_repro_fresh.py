@@ -82,11 +82,30 @@ def _manifest() -> Any:
 
 
 def _write(store: LocalBlobStore, outcome: dict[str, Any]) -> None:
+    """A finished bundle of EPISODE in `store`, its header and outcome as the trace reader reads them
+    (`carttrace.trace.reader.scan`)."""
     folder = store.root / "episodes" / "2026-10-21" / "run-000000000000" / EPISODE
     folder.mkdir(parents=True)
-    for name in ("episode.json", "bundle.json"):
-        (folder / name).write_text(json.dumps({"episode_id": EPISODE}))
-    (folder / "outcome.json").write_text(json.dumps(outcome))
+    header = {
+        "schema": "mc.trace.v1",
+        "episode_id": EPISODE,
+        "run_id": "run-000000000000",
+        "manifest_id": "mf-000000000000",
+        "mode": "sandbox",
+        "started_at": "2026-10-21T10:00:00.000Z",
+        "store": {"store_id": "ct-test-001", "domain": "ct-001.example", "category": "footwear"},
+        "task": {"task_id": "tk-1", "intent": "specify", "category": "footwear", "opening": "Find me boots"},
+        "condition": {"name": "baseline"},
+        "profile": {},
+        "seed": 1,
+        "code_version": "test",
+    }
+    (folder / "episode.json").write_text(json.dumps(header))
+    (folder / "bundle.json").write_text("{}")
+    ended = {"boundary": "none", "ended_at": "2026-10-21T10:05:00.000Z", **outcome}
+    if "state_digest" in outcome:
+        ended["state_digest"] = {"count": 0, **outcome["state_digest"]}
+    (folder / "outcome.json").write_text(json.dumps(ended))
 
 
 class Runner:
@@ -114,7 +133,7 @@ class Runner:
             while chat.unused:
                 sent += [c.arguments for c in (await chat.chat("agent", [])).tool_calls]
         state = _digest(sent)
-        outcome = {"end_reason": "cart_ready", "final_cart": {"model": model}}
+        outcome = {"end_reason": "cart_ready", "final_cart": {"cart_id": model}}
         _write(store, {**outcome, "state_digest": {"state": state, "events": state}})
         return SimpleNamespace(episodes_resumed=0)
 
@@ -204,7 +223,7 @@ def test_a_second_rerun_with_another_model_runs_that_model(
 def test_a_rerun_into_a_folder_holding_an_earlier_layouts_bundle_still_runs(
     rerun_world: Runner, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _write(LocalBlobStore(tmp_path / "out" / "reruns"), {"end_reason": "gave_up", "final_cart": {"model": "old"}})
+    _write(LocalBlobStore(tmp_path / "out" / "reruns"), {"end_reason": "gave_up", "final_cart": {"cart_id": "old"}})
     code, printed = _rerun(tmp_path, "model-B", capsys)
     assert code == 0 and "model-B" in printed["cart"]
     assert [r["model"] for r in rerun_world.ran] == ["model-B"]
@@ -222,7 +241,7 @@ async def test_a_replay_that_the_runner_resumed_from_a_bundle_it_found_is_refuse
 def test_a_rerun_that_the_runner_resumed_from_a_bundle_it_found_fails(
     rerun_world: Runner, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rerun_world.staged = {"end_reason": "cart_ready", "final_cart": {"model": "old"}}
+    rerun_world.staged = {"end_reason": "cart_ready", "final_cart": {"cart_id": "old"}}
     code, printed = _rerun(tmp_path, "model-B", capsys)
     assert code == 2 and "cart" not in printed
 
