@@ -95,7 +95,9 @@ uv run carttrace rerun ep-00079e641081 --dataset dataset --worlds worlds \
 
 Any OpenAI-compatible chat endpoint with tool calling works (vLLM, llama.cpp, Ollama, or a hosted API with
 `--api-key-env`). The row keeps its store, task, shopper, protocol, payment method, faults and seed; your agent gets
-the same prompt and tools. The new trace is written under `var/replays/reruns/` in the same format.
+the same prompt and tools. The new trace is written under `var/replays/reruns/` in the same format, in a new folder
+for each run (`<episode id>-<UTC time>-<random>`), so earlier runs are kept; a replay
+writes to a new folder under `var/replays/` the same way.
 
 ## Good to know
 
