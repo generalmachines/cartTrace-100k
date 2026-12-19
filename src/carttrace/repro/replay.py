@@ -14,18 +14,19 @@ import dataclasses
 import itertools
 import json
 import re
+import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from carttrace.collect.bindings import Bindings, default_bindings
 from carttrace.collect.manifest import Manifest, seal
 from carttrace.config.schema import Settings
 from carttrace.core.canon import dumps, loads
-from carttrace.core.errors import NotFoundError
+from carttrace.core.errors import NotFoundError, ValidationError
 from carttrace.repro.published import load_published, published_ids, serve_as
 from carttrace.repro.recorded import (
     ANY_FIELD,
@@ -37,6 +38,9 @@ from carttrace.repro.recorded import (
     phone_fields,
     recorded_calls,
 )
+
+if TYPE_CHECKING:
+    from carttrace.collect.runner import RunSummary
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +99,32 @@ def _buyer(manifest: Manifest, header: Mapping[str, Any]) -> dict[str, str]:
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def run_folder(root: Path, episode_id: str) -> Path:
+    """A new, empty folder under `root` for one invocation's run of `episode_id`.
+
+    Why. The collector's runner resumes: an episode whose bundle is already in its store counts as done and is not run
+    again (`carttrace.collect.runner`). A replay or rerun whose store held an earlier invocation's bundle would report
+    that run, not run its own. So every invocation writes into a folder of its own, named for the episode and the time
+    (UTC) and made unique by `tempfile.mkdtemp` (created exclusively, with a random suffix): concurrent invocations
+    never share one, and nothing an earlier invocation wrote is touched. The id comes from the trace, so one that is
+    not a single plain path component (`ep-00079e641081`) is refused rather than let it name a folder outside `root`."""
+    if episode_id in ("", ".", "..") or Path(episode_id).name != episode_id:
+        raise ValidationError(f"episode id {episode_id!r} cannot name a folder", hint="check the trace's episode.json")
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return Path(tempfile.mkdtemp(prefix=f"{episode_id}-{stamp}-", dir=root))
+
+
+def ran_afresh(summary: RunSummary, episode_id: str) -> None:
+    """Raise unless the runner ran `episode_id` rather than resuming it from a bundle it found: a run folder starts
+    empty, so a resumed episode's bundle came from somewhere else, and its result is not this invocation's."""
+    if summary.episodes_resumed:
+        raise ValidationError(
+            f"the runner took {episode_id} as done from a bundle it found instead of running it",
+            hint="run it again; if it repeats, look for a staged bundle of it under trace.staging_dir",
+        )
 
 
 def replay_settings(settings: Settings) -> Settings:
@@ -191,12 +221,14 @@ async def replay(
     settings: Settings,
     out: Path,
 ) -> ReplayResult:
-    """Run the trace in `bundle_dir` again from `manifest` (its world's), writing the new bundle under `out`: once per
-    spelling of the persona's phone until one reaches the trace's state, or every one has been tried."""
+    """Run the trace in `bundle_dir` again from `manifest` (its world's), writing the new bundle under a new folder of
+    `out` (`run_folder`): once per spelling of the persona's phone until one reaches the trace's state, or every one
+    has been tried."""
     header = loads((bundle_dir / "episode.json").read_bytes())
     buyer = _buyer(manifest, header)
     turns = read_jsonl(bundle_dir / "turns.jsonl")
     spellings = phone_spellings(buyer.get("phone")) if any("phone-" in json.dumps(t) for t in turns) else [None]
+    out = run_folder(out, str(header["episode_id"]))
     result: ReplayResult | None = None
     for i, phone in enumerate(spellings):
         result = await _replay_once(
@@ -305,7 +337,7 @@ async def _replay_once(
     with published_ids(), _harness_on(clock):
         if world.is_file():
             load_published(world)
-        await run_manifest(
+        summary = await run_manifest(
             row,
             settings=plain,
             live_flag=False,
@@ -316,6 +348,7 @@ async def _replay_once(
             clock=clock,
             handle_signals=False,
         )
+    ran_afresh(summary, episode_id)
     found = await asyncio.to_thread(lambda: sorted(out.rglob(f"{episode_id}/outcome.json")))
     again: Mapping[str, Any] = loads(found[-1].read_bytes()) if found else {}
     published = outcome.get("state_digest") or {}

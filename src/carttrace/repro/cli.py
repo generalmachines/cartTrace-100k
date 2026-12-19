@@ -29,7 +29,10 @@ def _settings(var: Path) -> Any:
     from carttrace.config import settings
 
     base = settings()
-    return base.model_copy(update={"paths": base.paths.model_copy(update={"var": var})})
+    # The run stages its bundle in its own folder: the runner uploads every finished bundle it finds staged into its
+    # store and then counts it as done, so a bundle another invocation left staged would stand in for this one's run.
+    trace = base.trace.model_copy(update={"staging_dir": var / "staging" / "traces"})
+    return base.model_copy(update={"paths": base.paths.model_copy(update={"var": var}), "trace": trace})
 
 
 def _scratch_var(worlds: Path) -> Path:
@@ -85,7 +88,7 @@ def server_root(url: str) -> str:
 
 def cmd_rerun(args: argparse.Namespace) -> int:
     from carttrace.collect.runner import run_manifest
-    from carttrace.repro.replay import one_row, replay_settings
+    from carttrace.repro.replay import one_row, ran_afresh, replay_settings, run_folder
     from carttrace.storage.local import LocalBlobStore
 
     bundle = _bundle(args)
@@ -100,12 +103,13 @@ def cmd_rerun(args: argparse.Namespace) -> int:
     from carttrace.repro.worlds import world_files
 
     row = one_row(_manifest(args.worlds, bundle), str(header["episode_id"]))
-    out = args.out / "reruns"
+    out = run_folder(args.out / "reruns", str(header["episode_id"]))
     with published_ids():  # the withheld world answers to its published id (carttrace.repro.published)
         load_published(world_files(args.worlds, str(header["envpack"]))[0])
-        asyncio.run(
+        summary = asyncio.run(
             run_manifest(row, settings=settings, live_flag=False, store=LocalBlobStore(out), handle_signals=False)
         )
+    ran_afresh(summary, str(header["episode_id"]))
     found = sorted(out.rglob(f"{header['episode_id']}/outcome.json"))
     if not found:
         print("the rerun wrote no outcome; see the run's status under", var, file=sys.stderr)

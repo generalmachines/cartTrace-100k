@@ -214,25 +214,88 @@ def test_a_rerun_endpoint_given_with_or_without_v1_is_called_once_at_v1() -> Non
     assert server_root("https://example.test/v10") == "https://example.test/v10"
 
 
-@pytest.mark.dataset
-@pytest.mark.skipif(
-    not os.environ.get("CARTTRACE_DATASET"),
-    reason="set CARTTRACE_DATASET, CARTTRACE_WORLDS and CARTTRACE_EPISODE to replay a published trace",
-)
-def test_a_published_trace_replays_to_its_own_hashes(tmp_path: Path) -> None:
+def _published(command: str, out: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     argv = [
         sys.executable,
         "-m",
         "carttrace.repro.cli",
-        "replay",
+        command,
         os.environ["CARTTRACE_EPISODE"],
         "--dataset",
         os.environ["CARTTRACE_DATASET"],
         "--worlds",
         os.environ["CARTTRACE_WORLDS"],
         "--out",
-        str(tmp_path),
+        str(out),
+        *extra,
     ]
-    done = subprocess.run(argv, capture_output=True, text=True, check=False)  # noqa: S603
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert json.dumps("REPRODUCED")[1:-1] in done.stdout
+    return subprocess.run(argv, capture_output=True, text=True, check=False)  # noqa: S603
+
+
+def _printed(stdout: str) -> dict[str, str]:
+    """The command's `name  value` lines."""
+    return dict(parts for line in stdout.splitlines() if len(parts := line.split(None, 1)) == 2)
+
+
+needs_dataset = pytest.mark.skipif(
+    not os.environ.get("CARTTRACE_DATASET"),
+    reason="set CARTTRACE_DATASET, CARTTRACE_WORLDS and CARTTRACE_EPISODE to replay a published trace",
+)
+
+
+@pytest.mark.dataset
+@needs_dataset
+def test_a_published_trace_replays_to_its_own_hashes(tmp_path: Path) -> None:
+    bundles = []
+    for _ in range(2):  # the second replay into the same folder runs again: it does not resume the first
+        done = _published("replay", tmp_path)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert json.dumps("REPRODUCED")[1:-1] in done.stdout
+        printed = _printed(done.stdout)
+        recorded, _, replayed = printed["calls"].split()[:3]
+        assert recorded == replayed and int(recorded) > 0
+        bundles.append(printed["bundle"])
+    assert bundles[0] != bundles[1] and all(Path(b).is_dir() for b in bundles)
+
+
+@pytest.mark.dataset
+@needs_dataset
+def test_a_rerun_asks_the_model_it_is_given_each_time(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    asked: list[str] = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        """An OpenAI-compatible chat endpoint whose agent only talks, naming the model it was asked for."""
+
+        def do_POST(self) -> None:  # noqa: N802
+            model = json.loads(self.rfile.read(int(self.headers["content-length"])))["model"]
+            asked.append(model)
+            reply = {"model": model, "choices": [{"message": {"content": f"{model} found nothing"}}]}
+            body = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    bundles = {}
+    try:
+        for model in ("model-A", "model-B"):
+            done = _published("rerun", tmp_path, "--base-url", url, "--model", model)
+            assert done.returncode == 0, done.stdout + done.stderr
+            assert asked and asked[-1] == model
+            printed = _printed(done.stdout)
+            bundles[model] = Path(printed["bundle"])
+    finally:
+        server.shutdown()
+    assert set(asked) == {"model-A", "model-B"}
+    for model, bundle in bundles.items():
+        assert f'"model":"{model}"' in (bundle / "turns.jsonl").read_text().replace(" ", "")
